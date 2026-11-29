@@ -1,5 +1,5 @@
 const API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/";
-const TOKEN = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8";
+const TOKEN = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@1";
 
 function notify(title, body) {
   $notification.post(title, "", body);
