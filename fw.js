@@ -42,7 +42,7 @@
 var INLINE_TOKENS = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@1";
 
 // 新服务商（鹅云/腾讯云 ECS 防火墙插件）
-var API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/";
+var API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/whitelist?token=";
 // 旧服务商（迁移前的 124.221.69.228），留作回退
 var LEGACY_API_BASE = "https://124.221.69.228/api/firewall/";
 var USE_LEGACY = false;
