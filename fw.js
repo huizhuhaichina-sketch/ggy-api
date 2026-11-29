@@ -1,34 +1,35 @@
 /*
- * po0 防火墙自动加白（换新服务商后的适配版）
+ * po0 防火墙自动加白 —— 新服务商 guguyun.com / cany_tencentecs 版本
  * 兼容：Surge / Stash / Shadowrocket / Loon / Quantumult X
  *
- * ⚠️ 迁移说明（相对旧版 124.221.69.228 的改动）：
- *  1. API_BASE 换成新面板 https://www.guguyun.com/cany_tencentecs/firewall/
- *  2. token 前缀由 pgnfw_ 改为 ctecsfw_，parseTokenEntries 已同步
- *  3. 新面板路径把「实例」放进路径段（cany_tencentecs），不再由脚本拼接
- *  4. 保留了旧域名常量作为可选回退（LEGACY_API_BASE），
- *     若新面板临时改回旧路径，把 USE_LEGACY 置 true 即可，无需改其它代码
+ * ⚠️ 与旧版 (124.221.69.228) 的协议差异 —— 共 6 处，缺一处就不工作：
  *
- * 端点：POST <API_BASE><token>/add[?slot=N]
- *   把"当前请求源 IP"加入白名单，并回显
- *   {enabled, whitelist:[{ip,slot}], limit, currentIp}。token 走 URL 路径，无需
- *   Authorization 头。服务端对已在白名单的 IP 做幂等处理（重复请求不
- *   重复占坑、不推进淘汰队列），因此这里每次直接无脑请求。
- *   加白粒度为 C 段（/24）：条目和 currentIp 都归一化成 x.x.x.0/24 回显，
- *   同段内换 IP 不产生新写入。脚本用 sameC24() 做匹配，兼容新旧格式。
- *   白名单写满后按写入时间先进先出自动淘汰最旧 IP；API 无删除接口。
+ *  1. 【方法】GET，不是 POST。POST 一律 404（返回整页 HTML）。
+ *  2. 【路径】/firewall/whitelist?token=<TOKEN>，不是 /firewall/<token>/add。
+ *     token 是 query 参数；把 token 拼进路径段会被当成非法分享链接。
+ *  3. 【槽位】槽位是 token 的一部分：token=<TOKEN>@N，不是 ?slot=N。
+ *     ?slot=N 会被忽略（实测得到的 mode=fixed 只是上一次调用的残留）。
+ *  4. 【响应】{"status":200,"msg":"...","data":{...}}，
+ *     没有旧的 enabled / limit / whitelist / currentIp 字段。
+ *     data.cidr 才是本次加白结果；data.action 表示服务端做了什么。
+ *  5. 【幂等】可放心重复调用：IP 已在白名单 → action=exists、changed=0、
+ *     不推进 FIFO 淘汰队列。失败时也是 HTTP 200，要看 body 里的 status。
+ *  6. 【粒度】entry_policy=single_ip、prefix_length=32 —— 加白的是单个 IP，
+ *     **不是 /24 网段**。旧的 sameC24() 在这种模式下会把同 C 段的不同 IP
+ *     误判为"已加白"，已换成 sameIp()。
  *
- * 策略：
- * - 每次直接 POST 上报当前出口 IP，蜂窝与 WiFi/有线同等处理。
- * - 默认 slotless 写入：按 updated_at 触发 FIFO 淘汰，被挤出的设备靠自己的
- *   cron/事件几分钟内自动补回。
- * - 可选固定槽位：token 后加 @N（如 pgnfw_xxx@0）→ POST .../add?slot=N，
- *   把本机 IP 钉在槽位 N，**永不被淘汰**。槽位写入语义：
- *     · 本机 IP 已在该槽位 → 刷新 updated_at；
- *     · 槽位有旧 IP → 行级顶替，旧 IP 丢弃；
- *     · 本机 IP 已 slotless → 删 slotless 行升级到该槽位；
- *     · 本机 IP 已占用**别的**槽位 → 403 冲突，需先去 UI 删旧槽位（脚本会报 ❌）。
- * - 蜂窝（主接口 pdp_ip*）写入的 IP 仅做 📶 标记，便于面板识别。
+ * data.action 取值（实测）：
+ *   exists      已存在，未变更（changed=0）
+ *   slot_move   迁移到固定槽位（changed=1）
+ *   （新增/替换 FIFO 中最旧条目时 action 为其它值，脚本按"已生效"处理）
+ *
+ * 槽位语义（实测，与旧版不同）：
+ *   - token 带 @N  → mode=fixed，把当前 IP 钉在槽位 N，并回写 matched_slot=N。
+ *   - token 不带   → mode=fifo，按写入时间先进先出淘汰最旧条目。
+ *   - 在已有槽位之间切换（@0 → @2 → @0）服务端会直接搬，**不报 403**；
+ *     不存在旧版的"槽位冲突"错误。
+ *   - 槽位号越界（如 @99）不报错，而是整体返回 status=400
+ *     "白名单分享链接无效或已失效"，脚本已特殊提示。
  *
  * token 来源（优先级从高到低）：
  * 1. argument: tokens=<ctecsfw_xxx>[@槽位],<ctecsfw_yyy>（Surge/Loon/Stash/SR 模块参数）
@@ -38,12 +39,12 @@
  */
 
 // 已按你的需求预填。公开仓库里请清空这一行改用模块参数，
-// 否则 token 会随代码一起公开（见 README 的脱敏说明）。
-var INLINE_TOKENS = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@1";
+// 否则 token 会随代码一起公开。
+var INLINE_TOKENS = "";
 
-// 新服务商（鹅云/腾讯云 ECS 防火墙插件）
+// 新服务商（鹅云 / 腾讯云 ECS 防火墙插件）
 var API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/whitelist?token=";
-// 旧服务商（迁移前的 124.221.69.228），留作回退
+// 旧服务商（迁移前的 124.221.69.228），保留但当前协议已不兼容，仅作记录
 var LEGACY_API_BASE = "https://124.221.69.228/api/firewall/";
 var USE_LEGACY = false;
 
@@ -173,7 +174,8 @@ function delay(ms) {
 }
 
 // 移动网络下单次请求失败很常见（cron 触发时链路刚唤醒 / 切网瞬间）。
-// 服务端对重复 IP 幂等，重试 POST /add 不会重复占坑或推进淘汰队列，因此可安全重试。
+// 服务端对重复 IP 幂等（action=exists、changed=0、不推进 FIFO 淘汰队列），
+// 移动网络下重试同一次 GET 加白请求不会重复占坑，因此可安全重试。
 var HTTP_RETRY = 3;
 var HTTP_RETRY_DELAY_MS = 1500;
 
@@ -214,33 +216,51 @@ function hasTokenPrefix(s) {
   return false;
 }
 
+// 把全角符号归一化成半角，并去掉首尾空白/引号。
+// Surge/Stash 的设置表单里用户会手输 token，中文输入法很容易打出
+// 全角 = ／ 全角逗号，或粘贴时带空格，不归一化会静默解析失败。
+function normalizeArgText(s) {
+  var t = String(s == null ? "" : s);
+  t = t.replace(/[＝]/g, "=").replace(/[，、；]/g, ",").replace(/[｜]/g, "|");
+  t = t.replace(/[\u200b-\u200d\ufeff]/g, ""); // 零宽字符（复制粘贴常见）
+  t = t.replace(/^\s+|\s+$/g, "");
+  if (/^["'].*["']$/.test(t)) t = t.slice(1, -1).replace(/^\s+|\s+$/g, "");
+  return t;
+}
+
 function getArgumentTokens() {
   if (typeof $argument === "undefined" || $argument === null) return "";
   // Loon 插件 argument=[{tokens}] 会注入对象形态
   if (typeof $argument === "object") return String($argument.tokens || "");
-  if (typeof $argument === "string") {
-    var arg = $argument.replace(/^\s+|\s+$/g, "");
-    if (!arg) return "";
-    // Shadowrocket 等客户端可能把配置里的外层引号原样传入，先剥掉
-    if (/^["'].*["']$/.test(arg)) arg = arg.slice(1, -1).replace(/^\s+|\s+$/g, "");
-    // Loon 也可能注入 JSON 字符串
-    if (arg.charAt(0) === "{") {
-      try {
-        return String(JSON.parse(arg).tokens || "");
-      } catch (e) {}
-    }
-    // Surge/Stash 风格 tokens=xxx&...
-    var pairs = arg.split("&");
-    for (var i = 0; i < pairs.length; i++) {
-      var idx = pairs[i].indexOf("=");
-      if (idx > 0 && pairs[i].slice(0, idx).replace(/^\s+|\s+$/g, "") === "tokens") {
-        return safeDecodeURIComponent(pairs[i].slice(idx + 1).replace(/^\s+|\s+$/g, ""));
+  if (typeof $argument !== "string") return "";
+
+  var arg = normalizeArgText($argument);
+  if (!arg) return "";
+
+  // Loon 也可能注入 JSON 字符串
+  if (arg.charAt(0) === "{") {
+    try {
+      return String(JSON.parse(arg).tokens || "");
+    } catch (e) {}
+  }
+
+  // Surge/Stash 风格 tokens=xxx，可能带 & 分隔的其它参数
+  // 注意：这里不校验前缀 —— 没带 ctecsfw_ 也要交给下游报"token 格式不对"，
+  // 而不是在这一层静默丢弃，否则用户只会看到"未配置 token"，不知道该改哪。
+  var pairs = arg.split("&");
+  for (var i = 0; i < pairs.length; i++) {
+    var idx = pairs[i].indexOf("=");
+    if (idx > 0) {
+      var key = pairs[i].slice(0, idx).replace(/^\s+|\s+$/g, "");
+      if (key === "tokens" || key === "token") {
+        var val = pairs[i].slice(idx + 1).replace(/^\s+|\s+$/g, "");
+        return safeDecodeURIComponent(val);
       }
     }
-    // 直接把整串当 token 填的兜底（如 Loon argument="ctecsfw_..."）
-    if (hasTokenPrefix(arg)) return arg;
   }
-  return "";
+
+  // 直接把整串当 token 填的兜底（如 argument=ctecsfw_... 或 Loon 的裸填）
+  return arg;
 }
 
 function parseTokenEntries(raw) {
@@ -303,19 +323,19 @@ function finish(title, content, allOk) {
 
 /* ---------- 业务逻辑 ---------- */
 
-// 服务端按 C 段（/24）加白，条目可能是精确 IP 或 x.x.x.0/24。
-// 任一侧为 /24 段时按前三段比较，两侧均为精确 IP 时要求全等。
-function sameC24(a, b) {
-  if (!a || !b) return false;
-  a = String(a);
-  b = String(b);
-  if (a === b) return true;
-  if (a.slice(-3) !== "/24" && b.slice(-3) !== "/24") return false;
-  var pa = a.replace("/24", "").split(".");
-  var pb = b.replace("/24", "").split(".");
-  return (
-    pa.length === 4 && pb.length === 4 && pa[0] === pb[0] && pa[1] === pb[1] && pa[2] === pb[2]
-  );
+// 新面板 entry_policy=single_ip、prefix_length=32：加白的是单个 IP（/32），
+// 不是 /24 网段。所以这里必须精确比较 —— 旧版的 sameC24() 会把同 C 段的
+// 不同 IP 当成"已加白"，在新服务商上会误报成功。
+function normIp(s) {
+  var t = String(s || "").replace(/^\s+|\s+$/g, "");
+  if (t.slice(-3) === "/32") t = t.slice(0, -3);
+  return t;
+}
+
+function sameIp(a, b) {
+  var x = normIp(a);
+  var y = normIp(b);
+  return x !== "" && x === y;
 }
 
 function readHistory(key) {
@@ -331,76 +351,79 @@ function readHistory(key) {
   }
 }
 
-// 新面板把「实例」放在路径里（如 cany_tencentecs），token 里不含，
-// 所以这里统一用 currentApiBase() 拼接，切换服务商只改上面的常量。
+// token 是 query 参数；固定槽位写成 token 的一部分（<TOKEN>@N），
+// 不是 ?slot=N —— 后者会被服务端忽略（实测）。
 function buildUrl(token, slot) {
-  var url = currentApiBase() + encodeURIComponent(token) + "/add";
-  if (slot !== null && slot !== undefined && slot !== "") {
-    url += "?slot=" + encodeURIComponent(slot);
-  }
-  return url;
+  var full = slot !== null && slot !== undefined && slot !== "" ? token + "@" + slot : token;
+  return currentApiBase() + encodeURIComponent(full);
 }
 
+// 服务端对已加白的 IP 幂等（action=exists、changed=0、不推进淘汰队列），
+// 所以每次无脑请求即可，不需要先查再写。
+var ACTION_LABEL = {
+  exists: "已存在，无需变更",
+  slot_move: "已迁移到固定槽位",
+  added: "已新增",
+  replaced: "已替换最旧条目",
+};
+
 function apiCall(token, slot) {
-  // token 走 URL 路径，命中 /add 即把当前出口 IP 加白；带 slot 则钉固定槽位
   var opts = {
     url: buildUrl(token, slot),
-    headers: { "Content-Type": "application/json" },
-    body: "",
+    headers: { Accept: "application/json" },
   };
   if (REQUEST_TIMEOUT !== null) opts.timeout = REQUEST_TIMEOUT;
 
-  return httpRequest("POST", opts).then(function (r) {
+  return httpRequest("GET", opts).then(function (r) {
     if (r.error) return { error: r.error };
-    var data = null;
+
+    var rawBody = String(r.body || "");
+    var body = null;
     try {
-      data = JSON.parse(r.body);
+      body = JSON.parse(rawBody);
     } catch (e) {}
-    // 带槽位写入且本机 IP 已占用别的槽位 → 服务端 403 冲突，需去 UI 删旧槽位
-    if (r.status === 403) {
+
+    // POST / 拼错路径时服务端回 404 整页 HTML，不能直接塞进通知
+    if (/^\s*</.test(rawBody)) {
       return {
-        error: "槽位冲突：本机 IP 已在其它槽位，请先去 UI 删除",
-        conflict: true,
-        currentIp: data && data.currentIp,
+        error: "返回 HTML 而非 JSON（多为路径或方法错误，本接口须用 GET）",
       };
     }
-    var errStatus = r.status && (r.status < 200 || r.status >= 300) ? r.status : 0;
-    if (!errStatus && data && typeof data.code === "number" && data.code >= 400) {
-      errStatus = data.code;
+    if (!body || typeof body !== "object") {
+      return { error: "响应异常: " + rawBody.slice(0, 80) };
     }
-    if (errStatus) {
-      // 新面板 404 会返回整页 HTML，不能直接塞进通知，统一截断并提示路径
-      var rawBody = String(r.body || "");
-      var isHtml = /^\s*</.test(rawBody);
-      var msg =
-        (data && (data.message || data.error)) ||
-        (isHtml
-          ? "返回 HTML 而非 JSON，检查 API_BASE / 实例路径 / token 是否正确"
-          : rawBody.replace(/^\s+|\s+$/g, "").slice(0, 80)) ||
-        "请求被拒绝";
-      var retrySuffix = r.retried ? "（已重试 " + r.retried + " 次）" : "";
-      return { error: "HTTP " + errStatus + ": " + msg + retrySuffix };
-    }
-    if (!data || typeof data !== "object") {
-      return { error: "响应异常: " + String(r.body).slice(0, 80) };
-    }
-    // whitelist 元素为 {ip, slot} 对象（旧版曾是纯 IP 字符串）：记下 ip→slot 再摊平成 IP 数组
-    var raw = Array.isArray(data.whitelist) ? data.whitelist : [];
-    data.slotOf = {};
-    raw.forEach(function (e) {
-      if (e && typeof e === "object" && e.slot !== null && e.slot !== undefined) {
-        data.slotOf[e.ip] = e.slot;
+
+    // ⚠️ 关键：新面板失败时 HTTP 状态也是 200，真结果在 body.status 里
+    var code = typeof body.status === "number" ? body.status : r.status;
+    if (code && (code < 200 || code >= 300)) {
+      var msg = body.msg || body.message || "请求被拒绝";
+      // 槽位号越界 / token 不存在都会落到这里，文案相同，所以提示里带上排查方向
+      if (String(msg).indexOf("分享链接无效") >= 0) {
+        msg = msg + "（检查 token 是否正确、槽位号是否越界）";
       }
-    });
-    data.whitelist = raw.map(function (e) {
-      return e && typeof e === "object" ? e.ip : e;
-    });
-    data.applied =
-      data.enabled === true &&
-      data.whitelist.some(function (ip) {
-        return sameC24(ip, data.currentIp);
-      });
-    return data;
+      var retrySuffix = r.retried ? "（已重试 " + r.retried + " 次）" : "";
+      return { error: "HTTP " + code + ": " + msg + retrySuffix };
+    }
+
+    var d = body.data && typeof body.data === "object" ? body.data : {};
+    // cidr 是本次加白结果；matched_cidr 是服务端匹配到的既有条目
+    var cidr = d.cidr || "";
+    return {
+      applied: cidr !== "",
+      currentIp: cidr,
+      matchedIp: d.matched_cidr || "",
+      action: d.action || "",
+      actionLabel: ACTION_LABEL[d.action] || d.action || "-",
+      // 注意：mode/slot 只反映 token 解析结果，可能是上一次调用残留的固定模式，
+      // 不作为展示依据；真正可信的是 matched_slot。
+      mode: d.mode || "",
+      matchedSlot: d.matched_slot === undefined ? null : d.matched_slot,
+      slot: slot,
+      changed: d.changed,
+      removed: d.removed_cidr || "",
+      prefix: d.prefix_length,
+      msg: body.msg || "",
+    };
   });
 }
 
@@ -415,7 +438,6 @@ function ensureWhitelisted(item, index) {
     return Promise.resolve(ctx);
   }
 
-  // 服务端对重复 IP 幂等，直接请求 /add 即可，无需先查
   return apiCall(item.token, item.slot).then(function (st) {
     if (st.applied) {
       var hist = readHistory(kvHist);
@@ -432,58 +454,77 @@ function ensureWhitelisted(item, index) {
 
 function isCellIpInHistory(hist, ip) {
   for (var i = 0; i < hist.length; i++) {
-    if (hist[i].src === "cell" && sameC24(hist[i].ip, ip)) return true;
+    if (hist[i].src === "cell" && sameIp(hist[i].ip, ip)) return true;
   }
   return false;
 }
 
-// 每 token 一行：不含 token，只含白名单/坑位信息；蜂窝加的 IP 标 📶
+// 每 token 一行：不含 token，只含加白结果 / 槽位 / 动作；蜂窝写的 IP 标 📶
 function describe(index, ctx) {
   var st = ctx.st;
-  var pin = ctx.slot !== null && ctx.slot !== undefined && ctx.slot !== "" ? " 📌" + ctx.slot : "";
+  var pin =
+    ctx.slot !== null && ctx.slot !== undefined && ctx.slot !== "" ? " 📌" + ctx.slot : "";
   var head = "#" + (index + 1) + pin + " ";
   if (st.error) return head + "❌ " + st.error;
-  if (st.enabled === false) return head + "⚠️ 防火墙未启用";
-  var limit = st.limit || 5;
-  var list = Array.isArray(st.whitelist) ? st.whitelist : [];
-  if (!st.applied) return head + "❌ 加白未生效 " + list.length + "/" + limit;
+  if (!st.applied) return head + "❌ 加白未生效（服务端未返回 cidr）";
 
   var hist = readHistory(ctx.kvHist);
-  var slotOf = st.slotOf || {};
-  var ips = list
-    .map(function (ip) {
-      var slotTag = slotOf[ip] !== undefined ? " 📌" + slotOf[ip] : "";
-      var cellTag = isCellIpInHistory(hist, ip) ? " 📶" : "";
-      return ip + slotTag + cellTag + (sameC24(ip, st.currentIp) ? " ←" : "");
-    })
-    .join("\n    ");
-  return head + "✅ " + list.length + "/" + limit + "\n    " + ips;
+  var line = normIp(st.currentIp);
+  if (isCellIpInHistory(hist, st.currentIp)) line += " 📶";
+
+  // prefix=32 时标明是单 IP 加白，避免误以为加了整个 C 段
+  var scope = st.prefix === 32 ? "（单 IP）" : "";
+  // 注意：mode/slot/matched_slot 只在 action=exists 时可信（都等于当前槽位）；
+  // 一旦发生 slot_move，slot 是目标槽位、matched_slot 是旧槽位，
+  // 且服务端会缓存固定模式，后续无槽位请求也可能回显旧的槽位号。
+  // 所以展示槽位统一用「本次请求传入的槽位」，不用回显值，避免误导。
+  var wantSlot = ctx.slot !== null && ctx.slot !== undefined && ctx.slot !== "" ? ctx.slot : null;
+  var slotText = wantSlot !== null ? " · 槽位 " + wantSlot : " · FIFO";
+  var tail = " · " + st.actionLabel;
+  if (st.changed) tail += " changed=" + st.changed;
+  if (st.removed) tail += " · 淘汰 " + normIp(st.removed);
+
+  return head + "✅ " + line + scope + slotText + tail;
 }
 
-// 读 token：模块参数 > 新 key > 旧 key（迁移兼容）> INLINE_TOKENS
+// 读 token 的来源优先级：模块参数 > 存储 key > INLINE_TOKENS。
+// 注意：模块参数一旦**填了内容**就以它为准，即使其中没有一个合法 token，
+// 也不再回退 —— 否则用户把 token 填错时，脚本会悄悄用脚本内联的值继续工作，
+// 表面"正常"但加白的是别人的 token，极难排查。
 function loadTokens() {
-  return (
-    parseTokenEntries(getArgumentTokens()).length
-      ? parseTokenEntries(getArgumentTokens())
-      : parseTokenEntries(storeRead(TOKENS_KEY) || storeRead(LEGACY_TOKENS_KEY) || "").length
-      ? parseTokenEntries(storeRead(TOKENS_KEY) || storeRead(LEGACY_TOKENS_KEY) || "")
-      : parseTokenEntries(INLINE_TOKENS || "")
-  );
+  var argRaw = getArgumentTokens();
+  if (argRaw) return { tokens: parseTokenEntries(argRaw), source: "argument" };
+
+  var stored = storeRead(TOKENS_KEY) || storeRead(LEGACY_TOKENS_KEY) || "";
+  if (stored) return { tokens: parseTokenEntries(stored), source: "store" };
+
+  return { tokens: parseTokenEntries(INLINE_TOKENS || ""), source: "inline" };
 }
 
 (function main() {
   try {
-    var tokens = loadTokens();
+    var loaded = loadTokens();
+    var tokens = loaded.tokens;
 
     if (tokens.length === 0) {
-      notify(
-        "po0 防火墙加白",
-        "未配置 token",
-        "模块参数 tokens / 存储 key " +
-          TOKENS_KEY +
-          " / 脚本内 INLINE_TOKENS 三选一填入 ctecsfw_ token"
-      );
-      finish("po0 加白：未配置 token", "请填入 ctecsfw_ token，多个用 , 或 | 分割", false);
+      // 区分"完全没填"和"填了但格式不对"，否则用户看到"未配置"会以为自己没填
+      var hintBody;
+      if (loaded.source === "argument") {
+        hintBody =
+          "模块参数里的 token 不含 " +
+          TOKEN_PREFIXES.join(" / ") +
+          " 前缀，无法识别。收到的参数：" +
+          getArgumentTokens().slice(0, 40) +
+          "\n正确格式：tokens=ctecsfw_xxxxxxxx@1";
+      } else if (loaded.source === "store") {
+        hintBody = "存储 key " + TOKENS_KEY + " 的内容不含合法 token，请检查或清空后改用模块参数。";
+      } else {
+        hintBody =
+          "没有任何 token 来源。请在模块参数填入：\n  tokens=ctecsfw_xxxxxxxx@1\n" +
+          "（@1 是固定槽位，可省略；多台设备用 | 分隔）";
+      }
+      notify("po0 防火墙加白", "未配置 token", hintBody);
+      finish("po0 加白：未配置 token", hintBody, false);
       return;
     }
 
@@ -501,12 +542,14 @@ function loadTokens() {
         for (var i = 0; i < results.length; i++) {
           var st = results[i].st;
           if (st.applied) okCount++;
-          if (st.currentIp) exitIp = st.currentIp;
+          if (st.currentIp) exitIp = normIp(st.currentIp);
           lines.push(describe(i, results[i]));
 
+          // 状态键加入 action，这样"已存在→迁移槽位"这类变化也能触发通知
           var slotKey =
             results[i].slot !== null && results[i].slot !== undefined ? String(results[i].slot) : "-";
-          var state = (st.currentIp || "?") + "|" + (st.applied ? "1" : "0") + "|" + slotKey;
+          var state =
+            (st.currentIp || "?") + "|" + (st.applied ? "1" : "0") + "|" + slotKey + "|" + (st.action || "-");
           if (storeRead(results[i].kvState) !== state) {
             storeWrite(state, results[i].kvState);
             changed = true;
