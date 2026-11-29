@@ -1,5 +1,5 @@
 const API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/";
-const TOKEN = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@1";
+const TOKEN_RAW = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@1";
 
 function notify(title, body) {
   $notification.post(title, "", body);
@@ -22,7 +22,13 @@ function httpRequest(url) {
 }
 
 (async function main() {
-  let url = API_BASE + "add?token=" + encodeURIComponent(TOKEN);
+  // 自动拆分 token 和 slot
+  let [token, slot] = TOKEN_RAW.split("@");
+  let url = API_BASE + "add?token=" + encodeURIComponent(token);
+  if (slot !== undefined) {
+    url += "&slot=" + slot;
+  }
+
   const res = await httpRequest(url);
   if (res.status === 200) {
     notify("✅ guguyun防火墙加白成功", res.msg + " " + res.data.cidr);
