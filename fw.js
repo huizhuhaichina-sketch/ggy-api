@@ -1,53 +1,95 @@
 /*
- * po0 写入令牌（一次性使用）
+ * po0 写入令牌 + 立即加白（一次性运行）
  *
- * 用法：Shadowrocket > 配置 > 模块 > 新建模块，把本文件内容整段贴进去保存，
- *       然后点该模块运行一次（或在「配置 > 编辑配置 > 脚本」里手动执行），
- *       看到「已保存」通知后即可删除本模块。
+ * ── 怎么用 ────────────────────────────────────────────────
+ * 做法：新建一个「模块」，把本文件整段贴进去保存 → 启用 → 等待通知。
  *
- * 作用：把 token 写进 Shadowrocket 的持久化存储 key "ctecsfw_tokens"，
- *       主脚本 po0-firewall-whitelist.js 会自动读取。
+ * 本脚本会做两件事：
+ *   1. 把 token 存进 key "ctecsfw_tokens"（主脚本之后每 10 分钟读它）
+ *   2. 当场调用一次加白接口，立刻看到结果
  *
- * 为什么这样绕：Shadowrocket 的模块行里写 argument= 会导致逗号切分失效，
- * script-path 后面的内容会被整段当成文件名（jsDelivr 报 Couldn't find the
- * requested file /fw.js",timeout=60,argument=...）。所以模块行不放参数。
+ * 看到「✅ 加白成功」的通知后，就可以删掉这个模块了。
+ * ─────────────────────────────────────────────────────────
  */
 
-// ↓↓↓ 把下面这一行的值换成你的 token（含 @槽位） ↓↓↓
-var TOKEN = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@1";
+// ↓↓↓ 你的 token。不写 @ = FIFO；想固定槽位就写成 ctecsfw_xxx@1 ↓↓↓
+var TOKEN = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8";
 
 var KEY = "ctecsfw_tokens";
+var API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/whitelist?token=";
 
-function done(t, c, ok) {
-  if (typeof $task !== "undefined") {
-    $notify("po0 写入令牌", t, c);
-    $done();
-  } else {
-    $notification.post("po0 写入令牌", t, c);
-    $done({ title: t, content: c, icon: ok ? "checkmark.circle" : "xmark.circle" });
-  }
+var isQX = typeof $task !== "undefined";
+
+function send(title, body) {
+  try {
+    if (isQX) $notify("po0 加白", title, body);
+    else if (typeof $notification !== "undefined") $notification.post("po0 加白", title, body);
+  } catch (e) {}
 }
 
 (function main() {
   try {
     if (!TOKEN || TOKEN.indexOf("ctecsfw_") !== 0) {
-      done("令牌格式不对", "必须是 ctecsfw_ 开头，例如 ctecsfw_xxxx@1", false);
+      send("❌ 令牌格式不对", "必须是 ctecsfw_ 开头，当前值：" + TOKEN);
       return;
     }
-    var ok = false;
-    if (typeof $task !== "undefined") {
+
+    // ── 1. 写入持久化存储 ──
+    var saved = false;
+    if (isQX) {
       $prefs.setValueForKey(TOKEN, KEY);
-      ok = $prefs.valueForKey(KEY) === TOKEN;
+      saved = $prefs.valueForKey(KEY) === TOKEN;
     } else if (typeof $persistentStore !== "undefined") {
-      ok = $persistentStore.write(TOKEN, KEY) === true;
-      if (!ok) ok = $persistentStore.read(KEY) === TOKEN;
+      $persistentStore.write(TOKEN, KEY);
+      saved = $persistentStore.read(KEY) === TOKEN;
     }
-    if (ok) {
-      done("已保存", "key=" + KEY + "\n现在可以删除本模块，主脚本会每 10 分钟自动加白。", true);
+
+    // ── 2. 立即加白 ──
+    var url = API_BASE + encodeURIComponent(TOKEN);
+    var cb = function (err, resp, body) {
+      var text = String(body || "");
+      var msg = "存储：" + (saved ? "✅ 已写入" : "❌ 写入失败");
+
+      if (err) {
+        send("❌ 请求失败", msg + "\n" + String(err));
+        return;
+      }
+
+      var json = null;
+      try {
+        json = JSON.parse(text);
+      } catch (e) {}
+
+      if (!json) {
+        send("❌ 返回异常", msg + "\n" + text.slice(0, 120));
+        return;
+      }
+
+      var d = json.data || {};
+      if (json.status === 200 && d.cidr) {
+        send(
+          "✅ 加白成功",
+          msg +
+            "\nIP：" + d.cidr +
+            "\n模式：" + (d.mode || "-") +
+            "\n动作：" + (d.action || "-")
+        );
+      } else {
+        send("❌ 加白失败", msg + "\n" + (json.msg || text.slice(0, 120)));
+      }
+    };
+
+    if (isQX) {
+      $task.fetch({ url: url, method: "GET" }).then(
+        function (r) { cb(null, r, r.body); },
+        function (e) { cb((e && e.error) || e, null, null); }
+      );
+    } else if (typeof $httpClient !== "undefined") {
+      $httpClient.get({ url: url, timeout: 30 }, cb);
     } else {
-      done("写入失败", "请确认在 Shadowrocket 内运行本脚本，且已开启模块。", false);
+      send("❌ 环境不支持", "请在 Shadowrocket / Surge / Loon 内运行");
     }
   } catch (e) {
-    done("脚本异常", String((e && e.message) || e), false);
+    send("❌ 脚本异常", String((e && e.message) || e));
   }
 })();
