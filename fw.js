@@ -41,7 +41,7 @@
 // 已按你的需求预填。公开仓库里请清空这一行改用模块参数，
 // 否则 token 会随代码一起公开。
 // 不写 @槽位 = FIFO 模式。想固定槽位（永不被淘汰）就改成 ctecsfw_xxx@1
-var INLINE_TOKENS = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8";
+var INLINE_TOKENS = "ctecsfw_qeyaALhbDTanr6ZkN_o0IYR6m1pl_YRpE94SewQWwc8@0";
 
 // 新服务商（鹅云 / 腾讯云 ECS 防火墙插件）
 var API_BASE = "https://www.guguyun.com/cany_tencentecs/firewall/whitelist?token=";
